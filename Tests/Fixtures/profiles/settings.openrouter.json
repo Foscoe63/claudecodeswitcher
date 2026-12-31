@@ -1,0 +1,4 @@
+{
+  "env": {"ANTHROPIC_BASE_URL":"https://openrouter.ai/api","ANTHROPIC_AUTH_TOKEN":"fake-old-token","ANTHROPIC_MODEL":"old/model"},
+  "enabledPlugins": {}
+}
