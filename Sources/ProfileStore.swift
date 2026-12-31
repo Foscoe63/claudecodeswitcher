@@ -35,6 +35,7 @@ struct ProfileStore {
     var profilesDir: URL { claudeDir.appendingPathComponent("profiles", isDirectory: true) }
     var settingsURL: URL { claudeDir.appendingPathComponent("settings.json") }
     var launcherURL: URL { profilesDir.appendingPathComponent("Launch Claude Code.command") }
+    var settingsBackupURL: URL { claudeDir.appendingPathComponent("settings.json.switcher-backup") }
 
     // MARK: - Claude Code Router apps
 
@@ -102,20 +103,9 @@ struct ProfileStore {
 
     /// Enabled non-Claude CLI apps configured in Claude Code Router's profiles.
     func ccrApps() -> [CCRApp] {
-        guard FileManager.default.fileExists(atPath: ccrConfigURL.path) else { return [] }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(ccrConfigURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let db else { return [] }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 2000)
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT value_json FROM app_config", -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-        defer { sqlite3_finalize(stmt) }
-
         var result: [CCRApp] = []
         var seen = Set<String>()
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let cstr = sqlite3_column_text(stmt, 0) else { continue }
-            let json = String(cString: cstr)
+        for json in ccrConfigValues() {
             guard let data = json.data(using: .utf8),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let profileRoot = root["profile"] as? [String: Any],
@@ -138,6 +128,37 @@ struct ProfileStore {
             }
         }
         return result
+    }
+
+    // MARK: - Claude Code Router database
+
+    private func ccrConfigValues() -> [String] {
+        let path = ccrConfigURL.path
+        guard FileManager.default.fileExists(atPath: path) else { return [] }
+        if let values = readConfigValues(path, flags: SQLITE_OPEN_READONLY) { return values }
+        // A WAL database with no -wal file cannot be opened read-only. Everything is then in
+        // the main file, so read it as immutable, which also creates nothing next to it.
+        guard !FileManager.default.fileExists(atPath: path + "-wal") else { return [] }
+        return readConfigValues(ccrConfigURL.absoluteString + "?immutable=1", flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI) ?? []
+    }
+
+    /// nil means the database could not be read.
+    private func readConfigValues(_ name: String, flags: Int32) -> [String]? {
+        var db: OpaquePointer?
+        // SQLite returns a handle even when opening fails, so always close it.
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(name, &db, flags | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { return nil }
+        sqlite3_busy_timeout(db, 2000)
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT value_json FROM app_config", -1, &stmt, nil) == SQLITE_OK else { return nil }
+        var values: [String] = []
+        var status = sqlite3_step(stmt)
+        while status == SQLITE_ROW {
+            if let text = sqlite3_column_text(stmt, 0) { values.append(String(cString: text)) }
+            status = sqlite3_step(stmt)
+        }
+        return status == SQLITE_DONE ? values : nil
     }
 
     static func displayName(for id: String) -> (name: String, short: String) {
@@ -184,28 +205,50 @@ struct ProfileStore {
         return dict
     }
 
+    /// Settings that say which provider Claude Code talks to. Switching takes them from the
+    /// profile; everything else in settings.json stays as it is.
+    static let profileKeys: Set<String> = ["env", "apiKeyHelper", "model"]
+
+    /// What identifies the active profile. `model` is left out so that /model does not hide it.
+    private func providerSettings(_ dict: [String: Any]) -> NSDictionary {
+        let env = dict["env"] as? [String: Any] ?? [:]
+        var subset: [String: Any] = ["env": env]
+        subset["apiKeyHelper"] = dict["apiKeyHelper"]
+        return NSDictionary(dictionary: subset)
+    }
+
     func activeProfile() -> Profile? {
         guard let current = jsonObject(at: settingsURL) else { return nil }
-        let currentDict = NSDictionary(dictionary: current)
-        for profile in profiles {
-            guard let other = jsonObject(at: profile.file) else { continue }
-            if currentDict.isEqual(NSDictionary(dictionary: other)) {
-                return profile
-            }
+        let wanted = providerSettings(current)
+        return profiles.first { profile in
+            guard let other = jsonObject(at: profile.file) else { return false }
+            return wanted.isEqual(providerSettings(other))
         }
-        return nil
     }
 
     func activate(_ profile: Profile) throws {
         let data = try Data(contentsOf: profile.file)
-        let parsed = try JSONSerialization.jsonObject(with: data)
-        guard parsed is [String: Any] else {
+        guard var next = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "ClaudeCodeSwitcher", code: 1, userInfo: [NSLocalizedDescriptionKey: "Profile is not a JSON object: \(profile.file.path)"])
         }
         let fm = FileManager.default
         try fm.createDirectory(at: claudeDir, withIntermediateDirectories: true)
-        try data.write(to: settingsURL, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+        if fm.fileExists(atPath: settingsURL.path) {
+            // Back up first: if this fails, settings.json is left untouched.
+            let previous = try Data(contentsOf: settingsURL)
+            try writePrivate(previous, to: settingsBackupURL)
+            if let current = (try? JSONSerialization.jsonObject(with: previous)) as? [String: Any] {
+                for (key, value) in current where !Self.profileKeys.contains(key) {
+                    next[key] = value
+                }
+            }
+        }
+        try writeJSON(next, to: settingsURL)
+    }
+
+    private func writePrivate(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     // MARK: - Claude Code Router providers
@@ -235,20 +278,9 @@ struct ProfileStore {
     }
 
     func ccrProviders() -> [CCRProvider] {
-        guard FileManager.default.fileExists(atPath: ccrConfigURL.path) else { return [] }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(ccrConfigURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let db else { return [] }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 2000)
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT value_json FROM app_config", -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-        defer { sqlite3_finalize(stmt) }
-
         var result: [CCRProvider] = []
         var seen = Set<String>()
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let cstr = sqlite3_column_text(stmt, 0) else { continue }
-            let json = String(cString: cstr)
+        for json in ccrConfigValues() {
             guard let data = json.data(using: .utf8),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let providers = root["Providers"] as? [[String: Any]] else { continue }
@@ -289,11 +321,9 @@ struct ProfileStore {
     }
 
     private func writeJSON(_ dict: [String: Any], to url: URL) throws {
-        let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted])
-        let fm = FileManager.default
-        try fm.createDirectory(at: profilesDir, withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writePrivate(data, to: url)
     }
 
     static func applyModel(_ model: String, to env: inout [String: Any]) {

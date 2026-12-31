@@ -27,23 +27,24 @@ Needs Xcode command line tools and Apple silicon. The app is ad-hoc signed and n
 | Path | Access |
 | --- | --- |
 | `~/.claude/profiles/settings.<id>.json` | Read; written by "Add / Update provider" |
-| `~/.claude/settings.json` | Replaced when you switch profile |
+| `~/.claude/settings.json` | Rewritten when you switch profile |
+| `~/.claude/settings.json.switcher-backup` | The settings from before the last switch |
 | `~/.claude/profiles/Launch Claude Code.command` | Run by "Launch Claude Code". Not created by this project |
 | `~/.claude/switcher/launchers/` | Generated launch scripts for Router apps |
 | `~/.claude-code-router/config.sqlite` | Read only |
 
+## Switching profiles
+
+A profile supplies `env`, `apiKeyHelper` and `model`. All other settings in `settings.json`
+are kept; the profile only fills in ones that are missing. To vary another setting by
+profile, change it after switching. An `env` variable added by hand belongs in the profile,
+or the next switch drops it.
+
 ## Known issues
 
-1. **Router providers and apps can disappear from the menu.** The database is in WAL mode
-   and opened read-only. When it has no `-wal` file, the read fails silently and the menu
-   says no providers are configured.
-2. **Switching discards settings changes.** `settings.json` is overwritten with the profile,
-   with no backup, so anything Claude Code wrote there since is lost.
-3. **The menu title reads "Custom" after any such change,** because the active profile is
-   found by exact JSON equality.
-4. **"Update <provider> key" changes more than the key.** It also resets the base URL and
+1. **"Update <provider> key" changes more than the key.** It also resets the base URL and
    every model variable to the provider's first model. The tests expect this.
-5. **Updating a profile does not update `settings.json`,** even if that profile is active.
+2. **Updating a profile does not update `settings.json`,** even if that profile is active.
    Switch to it again to apply.
 
 ## Origin
